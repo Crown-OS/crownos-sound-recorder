@@ -5,14 +5,22 @@ use anyhow::{Context, Result};
 use ffmpeg_next::format::{Sample, sample};
 use ffmpeg_next::software::resampling;
 use ffmpeg_next::util::error::EAGAIN;
-use ffmpeg_next::{ChannelLayout, Packet, codec, decoder, format, frame, media};
+use ffmpeg_next::{ChannelLayout, Packet, Rational, Rescale, codec, decoder, format, frame, media};
 
 use super::probe::container_duration;
 use crate::encode::SAMPLE_RATE;
 use crate::util::ffmpeg::init_ffmpeg;
+use crate::util::sample_time::duration_to_samples;
 
 const PACKED_FLOAT: Sample = Sample::F32(sample::Type::Packed);
 const RESAMPLED_CAPACITY: usize = 16_384;
+const OUTPUT_TIME_BASE: Rational = Rational(1, SAMPLE_RATE as i32);
+
+/// Opus needs 80 ms of earlier sound to converge after a seek (RFC 7845, section 4.6).
+const SEEK_PREROLL: Duration = Duration::from_millis(80);
+/// FFmpeg cannot start at the last Ogg page or near the last FLAC frame. An Ogg page holds
+/// at most 255 packets, which is 5.1 s of 20 ms Opus frames.
+const UNSEEKABLE_END: Duration = Duration::from_secs(6);
 
 /// Decodes any audio file to mono 48 kHz `f32`, read like a stream.
 pub struct PcmDecoder {
@@ -24,6 +32,8 @@ pub struct PcmDecoder {
     decoded: frame::Audio,
     resampled: frame::Audio,
     read_offset: usize,
+    seek_target: Option<u64>,
+    samples_to_skip: u64,
     end_of_input_sent: bool,
     duration: Duration,
 }
@@ -37,9 +47,10 @@ impl PcmDecoder {
             .best(media::Type::Audio)
             .with_context(|| format!("{} has no audio", path.display()))?;
         let stream_index = stream.index();
-        let decoder = codec::Context::from_parameters(stream.parameters())?
+        let mut decoder = codec::Context::from_parameters(stream.parameters())?
             .decoder()
             .audio()?;
+        decoder.set_packet_time_base(stream.time_base());
         let duration = container_duration(&input);
         let mut resampled =
             frame::Audio::new(PACKED_FLOAT, RESAMPLED_CAPACITY, ChannelLayout::MONO);
@@ -53,6 +64,8 @@ impl PcmDecoder {
             decoded: frame::Audio::empty(),
             resampled,
             read_offset: 0,
+            seek_target: None,
+            samples_to_skip: 0,
             end_of_input_sent: false,
             duration,
         })
@@ -66,6 +79,7 @@ impl PcmDecoder {
     pub fn read(&mut self, samples: &mut [f32]) -> Result<usize> {
         let mut written = 0;
         while written < samples.len() {
+            self.skip_buffered();
             let buffered = self.resampled.samples();
             if self.read_offset == buffered {
                 if !self.refill()? {
@@ -82,15 +96,37 @@ impl PcmDecoder {
         Ok(written)
     }
 
+    /// Makes the next read start at the sample that `position` falls on.
     pub fn seek(&mut self, position: Duration) -> Result<()> {
-        let timestamp = i64::try_from(position.as_micros()).unwrap_or(i64::MAX);
+        let decode_start = position
+            .saturating_sub(SEEK_PREROLL)
+            .min(self.duration.saturating_sub(UNSEEKABLE_END));
+        let timestamp = i64::try_from(decode_start.as_micros()).unwrap_or(i64::MAX);
         self.input.seek(timestamp, ..timestamp)?;
         self.decoder.flush();
         self.resampler = None;
         self.resampled.set_samples(0);
         self.read_offset = 0;
         self.end_of_input_sent = false;
+        self.seek_target = Some(duration_to_samples(position));
+        self.samples_to_skip = 0;
         Ok(())
+    }
+
+    fn skip_buffered(&mut self) {
+        let unread = (self.resampled.samples() - self.read_offset) as u64;
+        let skipped = self.samples_to_skip.min(unread);
+        self.read_offset += skipped as usize;
+        self.samples_to_skip -= skipped;
+    }
+
+    fn skip_to_seek_target(&mut self) {
+        if let Some(target) = self.seek_target.take()
+            && let Some(timestamp) = self.decoded.timestamp()
+        {
+            let first_sample = timestamp.rescale(self.decoder.packet_time_base(), OUTPUT_TIME_BASE);
+            self.samples_to_skip = target.saturating_sub_signed(first_sample);
+        }
     }
 
     fn refill(&mut self) -> Result<bool> {
@@ -98,6 +134,7 @@ impl PcmDecoder {
         loop {
             match self.decoder.receive_frame(&mut self.decoded) {
                 Ok(()) => {
+                    self.skip_to_seek_target();
                     self.resample_decoded()?;
                     if self.resampled.samples() > 0 {
                         return Ok(true);
