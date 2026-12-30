@@ -36,7 +36,7 @@ pub fn enhanced_path(source: &Path, format: RecordingFormat) -> PathBuf {
     std::iter::once(ENHANCED_SUFFIX.to_owned())
         .chain((2..).map(|attempt: u32| format!("{ENHANCED_SUFFIX} {attempt}")))
         .map(candidate)
-        .find(|path| !path.exists())
+        .find(|path| !path.exists() && !peaks_sidecar(path).exists())
         .unwrap_or_default()
 }
 

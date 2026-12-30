@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use tempfile::TempPath;
 use voice_protocol::{Enhancement, JobId, voice};
 
 use super::{EnhanceError, RecordingWriter};
@@ -131,6 +132,8 @@ fn run(
         .connect()
         .map_err(EnhanceError::ServiceUnavailable)?;
     client.subscribe_blocking::<voice::JobFailed>(Some(REPLY_TIMEOUT))?;
+    let staging = tempfile::tempdir_in(target.parent().unwrap_or(Path::new(".")))?;
+    let pending_audio = staging.path().join("audio");
     let (input_reader, input_writer) = io::pipe()?;
     let (output_reader, output_writer) = io::pipe()?;
     let pending = client.enhance_pcm(enhancement, input_reader.into(), output_writer.into())?;
@@ -144,22 +147,21 @@ fn run(
         .name("enhance-receive".into())
         .spawn({
             let progress = Arc::clone(progress);
-            let target = target.clone();
-            move || receive(&target, format, output_reader, &progress)
+            let path = pending_audio.clone();
+            move || receive(&path, format, output_reader, &progress)
         })?;
     let failure = supervise(client, job, &receiver, progress);
     let received = receiver.join().map_err(|_| EnhanceError::Panicked)?;
     let fed = feeder.join().map_err(|_| EnhanceError::Panicked)?;
     if let Some(reason) = failure {
-        remove_output(&target);
         return Err(EnhanceError::JobFailed(reason));
     }
     if progress.is_cancelled() {
-        remove_output(&target);
         return Ok(EnhanceOutcome::Cancelled);
     }
     received?;
     fed?;
+    publish_output(&pending_audio, &target)?;
     Ok(EnhanceOutcome::Finished(target))
 }
 
@@ -264,9 +266,17 @@ fn pump(
     Ok(())
 }
 
-fn remove_output(target: &Path) {
-    let _ = fs::remove_file(target);
-    let _ = fs::remove_file(peaks_sidecar(target));
+fn publish_output(pending: &Path, target: &Path) -> io::Result<()> {
+    let audio = TempPath::try_from_path(pending)?;
+    let peaks = TempPath::try_from_path(peaks_sidecar(pending))?;
+    let sidecar = peaks_sidecar(target);
+    // Make the recording visible to the library only when its peaks are ready.
+    peaks.persist_noclobber(&sidecar)?;
+    if let Err(error) = audio.persist_noclobber(target) {
+        let _ = fs::remove_file(sidecar);
+        return Err(error.into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -283,6 +293,7 @@ mod tests {
     #[derive(Clone, Copy)]
     enum FakeBehaviour {
         Echo,
+        CloseInput,
         StallUntilCancelled,
     }
 
@@ -328,6 +339,7 @@ mod tests {
                         io::copy(&mut File::from(input), &mut File::from(output))
                     });
                 }
+                FakeBehaviour::CloseInput => drop(input),
                 FakeBehaviour::StallUntilCancelled => self.stalled.extend([input, output]),
             }
             Ok(JobId(7))
@@ -389,6 +401,80 @@ mod tests {
             "{original:?} vs {result:?}"
         );
         assert_eq!(read_peaks(&enhanced)?.len(), 60);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_feed_leaves_only_the_original_recording() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let sockets = directory.path().join("sockets");
+        spawn_fake_service(&sockets, FakeBehaviour::CloseInput)?;
+        let source = record_memo(directory.path(), 3.0)?;
+        let original = fs::read(&source)?;
+        let peaks = fs::read(peaks_sidecar(&source))?;
+        let target = enhanced_path(&source, RecordingFormat::Opus);
+
+        let job = EnhanceJob::start(
+            &source,
+            Enhancement::NoiseSuppression,
+            VoiceService::Directory(sockets),
+        )?;
+        let result = job.wait();
+        assert!(
+            matches!(&result, Err(EnhanceError::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe),
+            "{result:?}"
+        );
+        assert!(!target.exists());
+        assert!(!peaks_sidecar(&target).exists());
+        assert_eq!(fs::read(&source)?, original);
+        assert_eq!(fs::read(peaks_sidecar(&source))?, peaks);
+        Ok(())
+    }
+
+    #[test]
+    fn a_previous_peaks_file_keeps_its_own_name_and_data() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let sockets = directory.path().join("sockets");
+        spawn_fake_service(&sockets, FakeBehaviour::Echo)?;
+        let source = record_memo(directory.path(), 1.0)?;
+        let previous = directory.path().join("Memo (enhanced).ogg.peaks");
+        fs::write(&previous, b"previous peaks")?;
+        let target = directory.path().join("Memo (enhanced 2).ogg");
+
+        let job = EnhanceJob::start(
+            &source,
+            Enhancement::NoiseSuppression,
+            VoiceService::Directory(sockets),
+        )?;
+        assert_eq!(job.wait()?, EnhanceOutcome::Finished(target.clone()));
+        assert_eq!(fs::read(&previous)?, b"previous peaks");
+        assert_eq!(read_peaks(&target)?.len(), 20);
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_created_during_enhancement_keeps_its_contents() -> anyhow::Result<()> {
+        for existing_audio in [true, false] {
+            let directory = tempfile::tempdir()?;
+            let target = directory.path().join("Memo (enhanced).ogg");
+            let sidecar = peaks_sidecar(&target);
+            let pending = directory.path().join("pending");
+            fs::write(&pending, b"new audio")?;
+            fs::write(peaks_sidecar(&pending), b"new peaks")?;
+            let (existing, absent) = if existing_audio {
+                (&target, &sidecar)
+            } else {
+                (&sidecar, &target)
+            };
+            fs::write(existing, b"keep this")?;
+
+            let result = publish_output(&pending, &target);
+            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::AlreadyExists));
+            assert_eq!(fs::read(existing)?, b"keep this");
+            assert!(!absent.exists());
+            assert!(!pending.exists());
+            assert!(!peaks_sidecar(&pending).exists());
+        }
         Ok(())
     }
 
